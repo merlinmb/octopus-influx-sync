@@ -25,6 +25,9 @@ const GAS = {
 // Gas meters record cubic metres; bills use kWh. ~39.2 MJ per m³, 3.6 MJ per kWh.
 const GAS_KWH_PER_M3 = 39.2 / 3.6;
 
+// Tariff rates are stored in half-hourly slots.
+const HALF_HOUR_MS = 30 * 60 * 1000;
+
 // ─── Config from Environment ──────────────────────────────────────────────────
 
 function loadConfig() {
@@ -356,6 +359,35 @@ function calculateDispatchCostPence(dispatch, rates) {
 
   const unitRate = Number(matchedRate.value_inc_vat);
   return Number.isFinite(unitRate) ? chargeKwh * unitRate : null;
+}
+
+/**
+ * Prices a BOOST session from the stored half-hourly tariff. Octopus bills
+ * scheduled (SMART) charging at the EV device rate whatever time it runs, but a
+ * manual boost is billed by the clock: its energy is spread evenly across the
+ * session and each half hour charged at the rate stored for that slot.
+ * Returns null if any half hour has no stored rate, marking the day incomplete.
+ */
+function calculateBoostCostPence(start, end, chargeKwh, ratesByTime) {
+  const startMs = start.getTime();
+  const endMs = end.getTime();
+  const duration = endMs - startMs;
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || duration <= 0 ||
+      !Number.isFinite(chargeKwh) || ratesByTime.size === 0) {
+    return null;
+  }
+
+  let cursor = Math.floor(startMs / HALF_HOUR_MS) * HALF_HOUR_MS;
+  let costPence = 0;
+  while (cursor < endMs) {
+    const slotEnd = cursor + HALF_HOUR_MS;
+    const overlap = Math.min(endMs, slotEnd) - Math.max(startMs, cursor);
+    const rate = ratesByTime.get(cursor)?.rate;
+    if (!Number.isFinite(rate)) return null;
+    if (overlap > 0) costPence += chargeKwh * (overlap / duration) * rate;
+    cursor = slotEnd;
+  }
+  return costPence;
 }
 
 // ─── InfluxDB Query Helpers ───────────────────────────────────────────────────
@@ -1207,16 +1239,18 @@ async function syncElectricityTariffRates(apiKey, accountNumber, influx, from, t
 
 /**
  * Syncs Octopus smart-charging sessions into daily EV totals. Both SMART
- * (scheduled) and BOOST (manual bump) sessions add energy to the car, so the
- * latest seven London calendar days are re-fetched and rewritten on every run
- * to pick up corrections.
+ * (scheduled) and BOOST (manual bump) sessions add energy to the car. Two weeks
+ * are re-fetched and rewritten on every run so corrections still reach days
+ * that have already scrolled out of the seven-day dashboard view.
  */
 async function syncEvChargeDaily(apiKey, accountNumber, influx) {
   const label = '[EV Charge]';
   const now = new Date();
-  const from = new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000);
+  const lookbackDays = 14;
+  const from = new Date(now.getTime() - (lookbackDays + 1) * 24 * 60 * 60 * 1000);
   const today = londonDateKey(now);
-  const days = Array.from({ length: 7 }, (_, index) => addCalendarDays(today, index - 6));
+  const days = Array.from({ length: lookbackDays }, (_, index) =>
+    addCalendarDays(today, index - (lookbackDays - 1)));
   const totals = new Map(days.map((day) => [day, {
     chargeKwh: 0,
     chargeCostPence: 0,
@@ -1232,18 +1266,28 @@ async function syncEvChargeDaily(apiKey, accountNumber, influx) {
       ? `https://api.octopus.energy/v1/products/${tariff.productCode}/electricity-tariffs/${tariff.tariffCode}/standard-unit-rates/`
       : ELECTRICITY.agileRatesUrl;
   const ratesFrom = tariff?.validFrom || from;
-  const [sessions, rates, manualRows] = await Promise.all([
+  const [sessions, rates, manualRows, tariffRows] = await Promise.all([
     fetchSmartFlexChargingSessions(apiKey, accountNumber, from, now),
     fetchAllPages(apiKey, evRatesUrl, {
       period_from: ratesFrom.toISOString(),
       period_to: now.toISOString(),
     }),
     queryMeasurement(influx, 'ev_manual_daily', ['charge_kwh', 'charge_cost_pence'], from.toISOString()),
+    queryMeasurement(influx, 'electricity_tariff', ['unit_rate_pence', 'tariff_code'],
+      new Date(from.getTime() - HALF_HOUR_MS).toISOString()),
   ]);
   const manualTotals = new Map(manualRows.map((row) => [londonDateKey(new Date(row.time)), {
     chargeKwh: Number(row.charge_kwh),
     chargeCostPence: Number(row.charge_cost_pence),
   }]));
+  const clockRates = new Map();
+  for (const row of tariffRows) {
+    const time = new Date(row.time).getTime();
+    const tariffCode = String(row.tariff_code || '');
+    const current = clockRates.get(time);
+    if (current?.tariffCode.includes('IOG') && !tariffCode.includes('IOG')) continue;
+    clockRates.set(time, { rate: Number(row.unit_rate_pence), tariffCode });
+  }
 
   const usesSmartFlexSessions = sessions.length > 0;
   const charges = usesSmartFlexSessions
@@ -1251,6 +1295,7 @@ async function syncEvChargeDaily(apiKey, accountNumber, influx) {
       start: session.start,
       end: session.end,
       date: session.end,
+      type: session.type,
       chargeKwh: session.energyAdded?.unit === 'KILOWATT_HOUR'
         ? Number(session.energyAdded.value)
         : NaN,
@@ -1281,7 +1326,9 @@ async function syncEvChargeDaily(apiKey, accountNumber, influx) {
 
     refreshedDays.add(londonDateKey(new Date(charge.date)));
     total.chargeKwh += chargeKwh;
-    const costPence = calculateDispatchCostPence({ start, end, delta: chargeKwh }, rates);
+    const costPence = charge.type === 'BOOST'
+      ? calculateBoostCostPence(start, end, chargeKwh, clockRates)
+      : calculateDispatchCostPence({ start, end, delta: chargeKwh }, rates);
     if (costPence === null) {
       total.costComplete = false;
     } else {
